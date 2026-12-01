@@ -39,6 +39,9 @@
 #include <string>
 #include <memory>
 #include <optional>
+#include <span>
+#include <utility>
+#include <vector>
 
 namespace mapnik {
 
@@ -101,6 +104,34 @@ class MAPNIK_DECL datasource : private util::noncopyable
 
   protected:
     parameters params_;
+};
+
+struct datasource_batch_request
+{
+    datasource const& source;
+    query const& request;
+};
+
+// Optional interface implemented alongside datasource. Separate instances of
+// the same implementation can opt into a shared batch by using the same key.
+class MAPNIK_DECL batch_datasource
+{
+  public:
+    explicit batch_datasource(std::string key = {})
+        : key_(std::move(key))
+    {}
+
+    virtual ~batch_datasource() = default;
+
+    // An empty key limits batching to queries for this instance.
+    std::string const& batch_key() const noexcept { return key_; }
+
+    // Return one independent feature stream per request, in input order.
+    // The requests and their references are borrowed for this call only.
+    virtual std::vector<featureset_ptr> features_batch(std::span<datasource_batch_request const> requests) const = 0;
+
+  private:
+    std::string const key_;
 };
 
 using datasource_name = char const* (*)();

@@ -52,6 +52,7 @@
 #include <span>
 #include <vector>
 #include <stdexcept>
+#include <typeinfo>
 
 namespace mapnik {
 
@@ -67,6 +68,7 @@ struct layer_rendering_material
     std::vector<layer_rendering_material> materials_;
     std::optional<query> query_;
     processor_context_ptr context_;
+    batch_datasource const* batch_ = nullptr;
 
     layer_rendering_material(layer const& lay, projection const& dest)
         : lay_(lay),
@@ -101,13 +103,65 @@ inline bool can_share_features(layer_rendering_material const& a, layer_renderin
            x.variables() == y.variables();
 }
 
+inline std::size_t featureset_count(layer_rendering_material const& mat)
+{
+    return !mat.lay_.group_by().empty() || mat.lay_.cache_features() ? 1 : mat.active_styles_.size();
+}
+
+inline bool can_batch_features(batch_datasource const& first, batch_datasource const& next)
+{
+    return &first == &next || (!first.batch_key().empty() && first.batch_key() == next.batch_key() &&
+                               typeid(first) == typeid(next));
+}
+
+inline void query_batch(std::vector<layer_rendering_material*> const& batch)
+{
+    std::vector<datasource_batch_request> requests;
+    requests.reserve(batch.size());
+    for (auto const* mat : batch)
+        requests.push_back({*mat->lay_.datasource(), *mat->query_});
+
+    auto results = batch.front()->batch_->features_batch(requests);
+    if (results.size() != batch.size())
+        throw datasource_exception("Batch datasource returned a different number of feature streams than requested");
+
+    for (std::size_t i = 0; i < batch.size(); ++i)
+    {
+        auto& mat = *batch[i];
+        auto const count = featureset_count(mat);
+        if (count == 1)
+        {
+            mat.featureset_ptr_list_.push_back(std::move(results[i]));
+        }
+        else
+        {
+            auto shared = std::make_shared<shared_featureset>(std::move(results[i]));
+            for (std::size_t j = 0; j < count; ++j)
+                mat.featureset_ptr_list_.push_back(std::make_shared<shared_featureset_reader>(shared));
+        }
+    }
+}
+
 inline void query_materials(layer_rendering_material& root)
 {
     std::vector<layer_rendering_material*> materials;
     collect_query_materials(root, materials);
     std::vector<std::vector<layer_rendering_material*>> groups;
+    std::vector<std::vector<layer_rendering_material*>> batches;
     for (auto* mat : materials)
     {
+        if (mat->batch_)
+        {
+            auto batch = std::find_if(batches.begin(), batches.end(), [&](auto const& candidates) {
+                return can_batch_features(*candidates.front()->batch_, *mat->batch_);
+            });
+            if (batch == batches.end())
+                batches.push_back({mat});
+            else
+                batch->push_back(mat);
+            continue;
+        }
+
         auto group = std::find_if(groups.begin(), groups.end(), [&](auto const& candidates) {
             return can_share_features(*candidates.front(), *mat);
         });
@@ -129,8 +183,7 @@ inline void query_materials(layer_rendering_material& root)
             cache = std::make_shared<shared_featureset>(ds->features_with_context(*first->query_, first->context_));
         for (auto* mat : group)
         {
-            auto const count =
-              !mat->lay_.group_by().empty() || mat->lay_.cache_features() ? 1 : mat->active_styles_.size();
+            auto const count = featureset_count(*mat);
             for (std::size_t i = 0; i < count; ++i)
             {
                 if (cache)
@@ -140,6 +193,8 @@ inline void query_materials(layer_rendering_material& root)
             }
         }
     }
+    for (auto const& batch : batches)
+        query_batch(batch);
 }
 
 } // namespace detail
@@ -317,7 +372,9 @@ void feature_style_processor<Processor>::prepare_layer(layer_rendering_material&
         return;
     }
 
-    processor_context_ptr current_ctx = ds->get_context(ctx_map);
+    mat.batch_ = dynamic_cast<batch_datasource const*>(ds.get());
+    if (!mat.batch_)
+        mat.context_ = ds->get_context(ctx_map);
     proj_transform const* proj_trans_ptr = proj_transform_cache::get(mat.proj0_.params(), lay.srs());
     box2d<double> query_ext = extent;            // unbuffered
     box2d<double> unbuffered_query_ext = extent; // metatile, reprojected below for !unbuffered_bbox!
@@ -513,7 +570,6 @@ void feature_style_processor<Processor>::prepare_layer(layer_rendering_material&
     }
 
     mat.query_ = std::move(q);
-    mat.context_ = std::move(current_ctx);
 }
 
 template<typename Processor>

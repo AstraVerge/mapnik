@@ -1,5 +1,8 @@
 #include "catch.hpp"
 
+#include <mapnik/agg_renderer.hpp>
+#include <mapnik/image_util.hpp>
+
 #include <mapnik/memory_datasource.hpp>
 #include <mapnik/datasource_cache.hpp>
 #include <mapnik/feature.hpp>
@@ -285,6 +288,159 @@ TEST_CASE("shared features across layers")
     {
         std::set<std::string> const expected{"icon", "text"};
         REQUIRE(queries->front().property_names() == expected);
+    }
+}
+
+namespace {
+
+struct datasource_calls
+{
+    unsigned single = 0;
+    unsigned context = 0;
+    bool truncate_batch = false;
+    std::vector<std::vector<mapnik::query>> batches;
+};
+
+class counting_datasource : public mapnik::memory_datasource
+{
+  public:
+    counting_datasource(datasource_calls& calls, int row)
+        : mapnik::memory_datasource(mapnik::parameters()),
+          calls_(calls)
+    {
+        auto context = std::make_shared<mapnik::context_type>();
+        auto feature = mapnik::feature_factory::create(context, row);
+        feature->put_new("visible", row % 2);
+        mapnik::geometry::line_string<double> line;
+        line.emplace_back(10, row);
+        line.emplace_back(90, row);
+        feature->set_geometry(std::move(line));
+        push(feature);
+    }
+
+    mapnik::processor_context_ptr get_context(mapnik::feature_style_context_map&) const override
+    {
+        ++calls_.context;
+        return {};
+    }
+
+    mapnik::featureset_ptr features(mapnik::query const& q) const override
+    {
+        ++calls_.single;
+        return mapnik::memory_datasource::features(q);
+    }
+
+    mapnik::box2d<double> envelope() const override { return {-10000, -10000, 10000, 10000}; }
+
+  protected:
+    datasource_calls& calls_;
+};
+
+class counting_batch_datasource : public counting_datasource, public mapnik::batch_datasource
+{
+  public:
+    counting_batch_datasource(datasource_calls& calls, int row, std::string key)
+        : counting_datasource(calls, row),
+          mapnik::batch_datasource(std::move(key))
+    {}
+
+    std::vector<mapnik::featureset_ptr> features_batch(std::span<mapnik::datasource_batch_request const> requests) const override
+    {
+        auto& queries = calls_.batches.emplace_back();
+        std::vector<mapnik::featureset_ptr> result;
+        for (auto const& item : requests)
+        {
+            auto const& source = static_cast<counting_batch_datasource const&>(item.source);
+            queries.push_back(item.request);
+            result.push_back(source.mapnik::memory_datasource::features(item.request));
+        }
+        if (calls_.truncate_batch)
+            result.pop_back();
+        return result;
+    }
+};
+
+mapnik::Map make_batch_test_map(datasource_calls& calls, bool batch)
+{
+    mapnik::Map map(256, 256, mapnik::MAPNIK_WEBMERCATOR_PROJ);
+    mapnik::feature_type_style style;
+    mapnik::rule rule;
+    rule.set_filter(mapnik::parse_expression("[visible] = 1"));
+    rule.append(mapnik::line_symbolizer());
+    style.add_rule(std::move(rule));
+    map.insert_style("lines", std::move(style));
+    for (int row = 1; row <= 100; ++row)
+    {
+        mapnik::layer layer(std::to_string(row), map.srs());
+        if (batch)
+            layer.set_datasource(std::make_shared<counting_batch_datasource>(calls, row, "archive"));
+        else
+            layer.set_datasource(std::make_shared<counting_datasource>(calls, row));
+        layer.set_buffer_size(row % 2 ? 0 : 32);
+        layer.add_style("lines");
+        map.add_layer(std::move(layer));
+    }
+    map.zoom_to_box({-10, -10, 110, 110});
+    return map;
+}
+
+std::string render_test_png(mapnik::Map const& map)
+{
+    mapnik::image_rgba8 image(map.width(), map.height());
+    mapnik::agg_renderer<mapnik::image_rgba8> renderer(map, image);
+    renderer.apply();
+    REQUIRE(renderer.painted());
+    return mapnik::save_to_string(image, "png32");
+}
+
+} // namespace
+
+TEST_CASE("batch datasource reads all active layers together", "[batch-datasource]")
+{
+    datasource_calls calls;
+    auto map = make_batch_test_map(calls, true);
+
+    SECTION("one source call per render with separate layer queries and identical PNG")
+    {
+        datasource_calls reference_calls;
+        auto const reference_png = render_test_png(make_batch_test_map(reference_calls, false));
+        CHECK(reference_calls.single == 100);
+        for (std::size_t pass = 1; pass <= 2; ++pass)
+        {
+            CHECK(render_test_png(map) == reference_png);
+            REQUIRE(calls.batches.size() == pass);
+            auto const& batch = calls.batches.back();
+            REQUIRE(batch.size() == 100);
+            CHECK(batch.front().get_bbox() != batch.back().get_bbox());
+            CHECK(batch.front().property_names().count("visible") == 1);
+            CHECK(calls.single == 0);
+            CHECK(calls.context == 0);
+        }
+    }
+
+    SECTION("separate archives and legacy sources can share a render")
+    {
+        map.get_layer(97).set_datasource(std::make_shared<counting_batch_datasource>(calls, 98, "other"));
+        map.get_layer(98).set_datasource(std::make_shared<counting_batch_datasource>(calls, 99, ""));
+        map.get_layer(99).set_datasource(std::make_shared<counting_datasource>(calls, 100));
+        map.get_layer(0).add_style("lines");
+
+        datasource_calls reference_calls;
+        auto reference = make_batch_test_map(reference_calls, false);
+        reference.get_layer(0).add_style("lines");
+        CHECK(render_test_png(map) == render_test_png(reference));
+        CHECK(calls.single == 1);
+        CHECK(calls.context == 1);
+        REQUIRE(calls.batches.size() == 3);
+        CHECK(calls.batches[0].size() == 97);
+        CHECK(calls.batches[1].size() == 1);
+        CHECK(calls.batches[2].size() == 1);
+    }
+
+    SECTION("a source must return one stream for each request")
+    {
+        calls.truncate_batch = true;
+        REQUIRE_THROWS_AS(render_test_png(map), mapnik::datasource_exception);
     }
 }
 
